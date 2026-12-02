@@ -4,6 +4,7 @@ import { purchaseTypes, qualificationTypes, referralContractAbi, type ChainPurch
 import { purchaseShares, shareRecipientIndex, remainingLevelPrice, ledgerScale } from "../../shared/compensation.ts";
 import { legacyPurchaseShares, version2PurchaseShares, version2RecipientDepth } from "./legacy-distribution.ts";
 import { polygonNetwork, type PolygonChainId } from "../../shared/evm-wallet.ts";
+import { checkedReserve, reserveInterface } from "./upgrade-reserve.ts";
 
 export const tokenAbi = ["function decimals() view returns (uint8)", "function symbol() view returns (string)",
   "function balanceOf(address) view returns (uint256)", "function allowance(address,address) view returns (uint256)",
@@ -12,6 +13,7 @@ export interface ReferralChainConfig {
   chainId?: string | number;
   rpcUrl: string; contractAddress: string; tokenAddress: string; authorityPrivateKey: string; minConfirmations: number;
   minGasBalance?: string;
+  reserveAddress?: string;
 }
 // Covers all 19 payouts, including fifteen recipients with empty token balances.
 // The fee cap has a separate 15% buffer above the RPC's current price.
@@ -26,6 +28,7 @@ export interface PurchasePayload {
   signature: string;
   automaticApproval?: boolean;
   rebirth?: boolean;
+  reserveFunding?: { address: string; amount: string };
 }
 export interface PreparedChainTransaction { stage: string; hash: string; raw: string; nonce: number; to: string }
 export interface QualificationPayload { member:string;configNonce:string;signature:string }
@@ -133,10 +136,20 @@ export class ReferralChainClient {
     if (payload.rebirth && await this.contract.getFunction("rebirthVersion")().catch(() => 0n) !== 1n)
       throw new Error("Waiting for deployment of the referral contract with paid reborn support.");
     const price = BigInt(purchaseShares(payload.quote.level).reduce((sum, share) => sum + share.units, 0)) * 10n ** BigInt(decimals - 6);
-    if (await this.token.getFunction("balanceOf")(payload.quote.buyer) < price) throw new Error("Waiting for sufficient token balance.");
+    // Persist the selected reserve in the payload before signing the outbox.
+    // Rebirths keep their existing wallet-only payment path.
+    if (!payload.rebirth && this.config.reserveAddress) {
+      const reserve = await checkedReserve(this, this.config.reserveAddress);
+      const amount: bigint = await reserve.getFunction("reserved")(payload.quote.buyer, payload.quote.level);
+      if (amount > 0n) payload.reserveFunding = { address: getAddress(this.config.reserveAddress), amount: amount.toString() };
+    }
+    const funding = payload.reserveFunding ? BigInt(payload.reserveFunding.amount) : 0n;
+    if (funding > price || payload.rebirth && funding > 0n) throw new Error("Invalid reserve funding.");
+    if (await this.token.getFunction("balanceOf")(payload.quote.buyer) < price - funding) throw new Error("Waiting for sufficient token balance.");
     if (await this.token.getFunction("allowance")(payload.quote.buyer, this.config.contractAddress) < price) throw new Error("Waiting for token approval for automatic upgrades.");
-    return this.prepareBatch(this.authority, [{ stage: "purchase", to: this.config.contractAddress,
-      data: distributorInterface.encodeFunctionData(payload.rebirth ? "rebirth" : "autoUpgrade", [payload.quote, payload.uplines, payload.signature]), gasLimit: purchaseGasLimit }]);
+    return this.prepareBatch(this.authority, [{ stage: "purchase", to: payload.reserveFunding?.address ?? this.config.contractAddress,
+      data: (payload.reserveFunding ? reserveInterface : distributorInterface).encodeFunctionData(payload.reserveFunding ? "fundUpgrade" : payload.rebirth ? "rebirth" : "autoUpgrade", [payload.quote, payload.uplines, payload.signature]),
+      gasLimit: purchaseGasLimit + (payload.reserveFunding ? 200_000n : 0n) }]);
   }
 
   async prepareFeeUpdate(owner: Wallet, recipient: string, maxGasFee: bigint) {
@@ -197,9 +210,10 @@ export class ReferralChainClient {
     return result;
   }
 
-  async broadcast(raw: string) {
+  async broadcast(raw: string, reserveAddress?: string) {
     const decoded = Transaction.from(raw);
-    if (decoded.chainId !== BigInt(this.chainId) || decoded.value !== 0n || ![this.config.contractAddress, this.config.tokenAddress].some(address => getAddress(address) === decoded.to))
+    if (reserveAddress) await checkedReserve(this, reserveAddress);
+    if (decoded.chainId !== BigInt(this.chainId) || decoded.value !== 0n || ![this.config.contractAddress, this.config.tokenAddress, ...(reserveAddress ? [reserveAddress] : [])].some(address => getAddress(address) === decoded.to))
       throw new Error("Invalid persisted referral transaction.");
     // Re-broadcasts reuse the exact signed transaction/hash, never a new nonce.
     if (await this.provider.getTransactionReceipt(decoded.hash!)) return;
@@ -233,9 +247,24 @@ export class ReferralChainClient {
     const tx = await this.provider.getTransaction(receipt.hash);
     const automatic = version >= 3n && payload.quote.matrixCycle !== ZeroHash;
     const purchaseInterface = version >= 5n ? distributorInterface : version === 4n ? version4DistributorInterface : version === 3n ? version3DistributorInterface : legacyDistributorInterface;
-    const expectedData = purchaseInterface.encodeFunctionData(payload.rebirth ? "rebirth" : automatic ? "autoUpgrade" : "purchase", [payload.quote, payload.uplines, payload.signature]);
+    if (payload.reserveFunding) {
+      if (!automatic || payload.rebirth) throw new Error("Invalid reserve purchase.");
+      await checkedReserve(this, payload.reserveFunding.address);
+    }
+    const expectedData = (payload.reserveFunding ? reserveInterface : purchaseInterface).encodeFunctionData(payload.reserveFunding ? "fundUpgrade" : payload.rebirth ? "rebirth" : automatic ? "autoUpgrade" : "purchase", [payload.quote, payload.uplines, payload.signature]);
     if (!tx || tx.chainId !== BigInt(this.chainId) || tx.value !== 0n || (!automatic && getAddress(tx.from) !== getAddress(payload.quote.buyer))
-      || !tx.to || getAddress(tx.to) !== getAddress(this.config.contractAddress) || tx.data !== expectedData) throw new Error("Purchase transaction does not match its authorization.");
+      || !tx.to || getAddress(tx.to) !== getAddress(payload.reserveFunding?.address ?? this.config.contractAddress) || tx.data !== expectedData) throw new Error("Purchase transaction does not match its authorization.");
+    if (payload.reserveFunding) {
+      const funded = receipt.logs.filter(log => getAddress(log.address) === getAddress(payload.reserveFunding!.address)).flatMap(log => {
+        try { const event = reserveInterface.parseLog(log); return event?.name === "UpgradeFunded" ? [event] : []; } catch { return []; }
+      });
+      // Deposits may increase between preparation and execution. The contract
+      // consumes the full target-level reserve; record actual chain evidence.
+      if (funded.length !== 1 || funded[0]!.args.id !== payload.quote.id || getAddress(funded[0]!.args.member) !== getAddress(payload.quote.buyer)
+        || Number(funded[0]!.args.level) !== payload.quote.level || funded[0]!.args.cycle !== payload.quote.matrixCycle
+        || funded[0]!.args.amount < BigInt(payload.reserveFunding.amount) || funded[0]!.args.amount > await this.contract.getFunction("priceForLevel")(payload.quote.level))
+        throw new Error("Invalid reserve funding receipt.");
+    }
     const events = this.events(receipt);
     const completion = events.filter(event => event.name === "PurchaseCompleted");
     if (completion.length !== 1 || completion[0]!.args.id !== payload.quote.id || Number(completion[0]!.args.level) !== payload.quote.level

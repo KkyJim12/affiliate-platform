@@ -17,6 +17,15 @@ import { runDailyBackup } from "../scripts/lib/database-backup.mjs";
 
 const sources = readMigrations();
 
+test('upgrade reserve migration preserves wallet actions and accepts deposit and refund intents', () => isolated(async db => {
+  await migrate(db.pool, sources.filter(item => item.name < '0027_'));
+  await db.execute("INSERT INTO users VALUES('reserve-member','reserve-member','hash',NULL,NULL,'2026-12-02')");
+  await db.execute("INSERT INTO external_wallet_operations(id,user_id,request_key,kind,payload,created_at,updated_at) VALUES('old-send','reserve-member','old-send','send','{}','2026-12-02','2026-12-02')");
+  await migrate(db.pool, sources);
+  for (const kind of ['reserve_deposit', 'reserve_refund']) await db.execute("INSERT INTO external_wallet_operations(id,user_id,request_key,kind,payload,created_at,updated_at) VALUES($1,'reserve-member',$1,$1,'{}','2026-12-02','2026-12-02')", kind);
+  assert.deepEqual(await db.all("SELECT kind FROM external_wallet_operations ORDER BY kind"), [{ kind: 'reserve_deposit' }, { kind: 'reserve_refund' }, { kind: 'send' }]);
+}));
+
 test('daily backup delivery survives restarts, locks competing replicas, and retries failed mail with a cooldown',()=>isolated(async db=>{
   await migrate(db.pool,sources);
   const config = { directory: '.data/backups' };

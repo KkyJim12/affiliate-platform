@@ -1,4 +1,24 @@
 {
+  "reserve": {
+    "title": "Upgrade savings",
+    "hint": "Deposit USDT toward an automatic level upgrade. Deposits are voluntary; commissions are not collected automatically.",
+    "lockHint": "Funds are locked to your wallet and target level. They can fund that upgrade, or be refunded after you buy that level another way. Rebirth still uses your wallet balance.",
+    "viewContract": "View reserve contract",
+    "target": "Target level",
+    "level": "Level {level}",
+    "balance": "Saved: {amount} of {price} {symbol}",
+    "amount": "Amount to save (USDT)",
+    "installment": "Use one eighth of the level price: {amount} {symbol}",
+    "deposit": "Deposit and lock funds",
+    "approvalHint": "Automatic upgrades also need a separate token approval for the existing distributor. This approves spending up to the selected level's full price; it does not transfer funds.",
+    "approve": "Approve automatic upgrade",
+    "approved": "The token approval is ready. Upgrades wait for bracket completion and the rebirth payment.",
+    "refund": "Refund unused savings",
+    "resume": "Resume wallet action",
+    "dismiss": "Dismiss unsigned request",
+    "dismissHint": "Dismissing a request does not cancel a transaction already signed in your wallet.",
+    "submitted": "Transaction submitted. Refresh to check confirmation."
+  },
   "publicTree": {
     "title": "Find your referral tree.",
     "public": "Public network search",

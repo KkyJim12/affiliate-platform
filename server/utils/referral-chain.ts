@@ -34,7 +34,7 @@ export function referralChainClient() {
   if (referralPaymentMode() === "ledger" || !config.referral.contractAddress || !config.referral.authorityPrivateKey || !config.evm.tokenAddress) return null;
   appNetwork();
   return client ??= new ReferralChainClient({ chainId: appNetwork().chainId, rpcUrl: config.evm.rpcUrl || appNetwork().rpcUrl,
-    contractAddress: config.referral.contractAddress, tokenAddress: config.evm.tokenAddress,
+    contractAddress: config.referral.contractAddress, tokenAddress: config.evm.tokenAddress, reserveAddress: config.referral.reserveAddress || undefined,
     authorityPrivateKey: config.referral.authorityPrivateKey, minConfirmations: Number(config.referral.minConfirmations), minGasBalance: config.referral.minGasBalance });
 }
 export function requireChainClient() {
@@ -118,11 +118,11 @@ export async function submitChainPurchase(userId: string, password: string, leve
   });
 }
 
-async function rebroadcast(operationId: string, reader: ReferralChainClient) {
+async function rebroadcast(operationId: string, reader: ReferralChainClient, reserveAddress?: string) {
   if (externalWalletMode() && !(await db().one("SELECT id FROM referral_chain_purchases WHERE id = $1 AND signing_mode = 'automatic'", operationId))) return;
   const rows = await db().all("SELECT raw_transaction FROM referral_chain_transactions WHERE operation_id = $1 ORDER BY nonce", operationId);
   for (const row of rows) {
-    try { await reader.broadcast(row.raw_transaction); }
+    try { await reader.broadcast(row.raw_transaction, reserveAddress); }
     catch { /* A timeout is indeterminate. Keep the same signed bytes for recovery. */ }
   }
 }
@@ -132,7 +132,7 @@ export async function reconcileChainPurchase(purchase: ChainPurchaseRow): Promis
   const configured = requireChainClient();
   const reader = getAddress(purchase.contract_address) === getAddress(configured.config.contractAddress) && getAddress(purchase.token_address) === getAddress(configured.config.tokenAddress)
     ? configured : new ReferralChainClient({ ...configured.config,contractAddress: purchase.contract_address,tokenAddress: purchase.token_address });
-  await rebroadcast(purchase.id, reader);
+  await rebroadcast(purchase.id, reader, purchase.payload.reserveFunding?.address);
   const evidence = await reader.verifyPurchase(purchase.transaction_hash, purchase.payload);
   if (!evidence) {
     if (purchase.signing_mode === "external") {

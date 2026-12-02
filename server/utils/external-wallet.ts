@@ -16,6 +16,7 @@ import { EvmSendClient, type SendPlan } from "../lib/evm-send";
 import { referralProgram } from "./referral";
 import { audit } from "./admin";
 import { assertReferralPurchaseAllowed } from "./referral-purchase-access";
+import { prepareReserveCall, verifyReserveAction } from "../lib/upgrade-reserve";
 
 export async function connectedAddress(userId: string) {
   requireExternalWalletMode();
@@ -89,18 +90,18 @@ export async function confirmExternalPurchase(userId: string, id: string, hash: 
   return chainPurchaseStatus(await reconcileChainPurchase({ ...row, status: "pending", transaction_hash: validHash }));
 }
 
-interface OperationRow { id: string; user_id: string; request_key: string; kind: "send" | "fee"; status: ExternalOperation["status"]; transaction_hash: string | null;
-  payload: { call: WalletCall; plan?: SendPlan; recipient: string; contract?: string }; }
+interface OperationRow { id: string; user_id: string; request_key: string; kind: ExternalOperation["kind"]; status: ExternalOperation["status"]; transaction_hash: string | null;
+  payload: { call: WalletCall; plan?: SendPlan; recipient: string; contract?: string; reserve?: { level: number; units: string; amount: string }; cancelled?: boolean }; }
 function sendClient() {
   const config = useRuntimeConfig().evm;
   return new EvmSendClient({ rpcUrl: config.rpcUrl || appNetwork().rpcUrl, chainId: appNetwork().chainId,
     tokenAddress: config.tokenAddress, minConfirmations: Number(config.minConfirmations || 2) });
 }
 function operationStatus(row: OperationRow): ExternalOperation {
-  return { id: row.id, kind: row.kind, status: row.status, transactionHash: row.transaction_hash, call: row.payload.call,
-    recipient: row.payload.recipient, amount: row.payload.plan?.amount, symbol: row.payload.plan?.symbol, gasBudget: row.payload.plan?.gasBudget };
+  return { id: row.id, kind: row.kind, status: row.status, transactionHash: row.transaction_hash, call: row.payload.call, requestKey: row.request_key,
+    recipient: row.payload.recipient, amount: row.payload.plan?.amount ?? row.payload.reserve?.amount, symbol: row.payload.plan?.symbol, gasBudget: row.payload.plan?.gasBudget };
 }
-export async function prepareExternalOperation(userId: string, key: string, kind: "send" | "fee", body: Record<string, unknown>) {
+export async function prepareExternalOperation(userId: string, key: string, kind: ExternalOperation["kind"], body: Record<string, unknown>) {
   const address = await connectedAddress(userId);
   return withWalletLock(userId, async () => {
     const existing = await db().one<OperationRow>("SELECT * FROM external_wallet_operations WHERE user_id = $1 AND request_key = $2",userId,key);
@@ -113,7 +114,7 @@ export async function prepareExternalOperation(userId: string, key: string, kind
     if (kind === "send") {
       const plan = await sendClient().quote(address,String(body.recipient ?? ""),body.asset as "native" | "token",String(body.amount ?? ""));
       payload = { plan, recipient: plan.recipient, call: { from: address,to: plan.tx.to,data: plan.tx.data,value: plan.tx.value,nonce: plan.tx.nonce,chainId: appNetwork().chainId } };
-    } else {
+    } else if (kind === "fee") {
       const reader = requireChainClient(), state = await reader.inspect(undefined,undefined,false);
       let recipient: string;
       try { recipient = getAddress(String(body.address ?? "")); }
@@ -122,6 +123,9 @@ export async function prepareExternalOperation(userId: string, key: string, kind
       if (state.owner !== address) throw createError({ statusCode: 403, statusMessage: "Connect the wallet that owns the referral contract." });
       payload = { recipient, contract: getAddress(reader.config.contractAddress), call: { from: address,to: getAddress(reader.config.contractAddress),
         data: distributorInterface.encodeFunctionData("setFeeRecipient",[recipient]), value: "0", chainId: appNetwork().chainId } };
+    } else {
+      const plan = await prepareReserveCall(requireChainClient(), address, kind, Number(body.level), body.amount);
+      payload = { recipient: address, call: plan.call, reserve: { level: plan.level, units: plan.units, amount: plan.amount } };
     }
     const id = randomUUID(), now = new Date().toISOString();
     await db().execute("INSERT INTO external_wallet_operations (id,user_id,request_key,kind,payload,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$6)",id,userId,key,kind,JSON.stringify(payload),now);
@@ -131,6 +135,8 @@ export async function prepareExternalOperation(userId: string, key: string, kind
 export async function reconcileExternalOperation(row: OperationRow) {
   if (!row.transaction_hash || row.status !== "pending") return row;
   const result = row.kind === "send" ? await sendClient().verify(row.transaction_hash,row.payload.plan!)
+    : row.kind === "reserve_deposit" || row.kind === "reserve_refund"
+      ? await verifyReserveAction(requireChainClient(), row.transaction_hash, row.payload.call, row.kind, row.payload.reserve!.level, row.payload.reserve!.units)
     : row.payload.contract === getAddress(requireChainClient().config.contractAddress)
       ? await requireChainClient().verifyFeeUpdate(row.transaction_hash,row.payload.call.from,row.payload.recipient) : null;
   if (result) await transaction(async () => {
@@ -150,10 +156,13 @@ export async function confirmExternalOperation(userId: string,id: string,hash: u
   await connectedAddress(userId);
   const row = await db().one<OperationRow>("SELECT * FROM external_wallet_operations WHERE id = $1 AND user_id = $2",id,userId);
   if (!row) throw createError({ statusCode: 404, statusMessage: "Wallet action not found." });
-  if (row.status === "confirmed" || row.status === "failed") return operationStatus(row);
+  // Dismissing an unsigned UI intent cannot cancel a wallet transaction already
+  // sent outside the app. Accept its exact hash later so deposits stay visible.
+  const dismissedReserve = row.payload.cancelled && (row.kind === "reserve_deposit" || row.kind === "reserve_refund");
+  if (row.status === "confirmed" || row.status === "failed" && !dismissedReserve) return operationStatus(row);
   const provider = row.kind === "send" ? sendClient().provider : requireChainClient().provider;
   const validHash = await assertWalletTransaction(hash,row.payload.call,provider);
-  await db().execute("UPDATE external_wallet_operations SET transaction_hash = $1,status = 'pending',updated_at = $2 WHERE id = $3 AND status IN ('awaiting_signature','pending')",validHash,new Date().toISOString(),id);
+  await db().execute("UPDATE external_wallet_operations SET transaction_hash = $1,status = 'pending',updated_at = $2 WHERE id = $3 AND (status IN ('awaiting_signature','pending') OR status='failed' AND payload->>'cancelled'='true')",validHash,new Date().toISOString(),id);
   return operationStatus(await reconcileExternalOperation({ ...row,status: "pending",transaction_hash: validHash }));
 }
 export async function externalOperations(userId: string) {

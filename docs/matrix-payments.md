@@ -1,5 +1,9 @@
 # Binary matrix and unilevel payments (distribution version 5)
 
+Optional [upgrade savings](upgrade-reserve.md) can fund next-level purchases through
+a separate reserve contract while retaining the existing distributor and state.
+Deposits are voluntary; this does not automatically withhold commissions.
+
 [ภาษาไทย](th/matrix-payments.md) · [Documentation index](README.md) · [Deploy contracts](en/deploy-contracts.md)
 
 Level 1 costs 10 token units. Each subsequent level doubles, up to level 15.

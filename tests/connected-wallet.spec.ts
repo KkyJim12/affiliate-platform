@@ -13,6 +13,60 @@ const origin = 'http://127.0.0.1:3100';
 const passwordLogin = passwordLoginEnabled(process.env.NUXT_PUBLIC_PASSWORD_LOGIN_ENABLED);
 const rpc = () => new JsonRpcProvider(process.env.NUXT_EVM_RPC_URL,undefined,{ cacheTimeout: -1 });
 const post = (api: APIRequestContext,path: string,data: object) => api.post(path,{ headers: { Origin: origin },data });
+
+test('upgrade savings persist deposits and the automatic worker funds the original member from the reserve', async ({ page }) => {
+  test.skip(!process.env.NUXT_REFERRAL_RESERVE_ADDRESS, 'Run the disposable chain runner with --reserve.');
+  test.setTimeout(120000);
+  const provider = rpc(), wallet = Wallet.createRandom().connect(provider), database = openTestDatabase();
+  try {
+    const sponsorCode = await createTestAdmin('Reserve integration fixture password 42!');
+    const sponsor = await database.one('SELECT id FROM users WHERE referral_code=$1', sponsorCode);
+    await database.execute('INSERT INTO connected_wallets(user_id,address,created_at) VALUES($1,$2,$3)', sponsor!.id, new Wallet(process.env.REFERRAL_TEST_OWNER_KEY!).address, new Date().toISOString());
+    await fund(wallet, provider);
+    await injectWallets(page, wallet, provider);
+    const user = await login(page.request, wallet, sponsorCode);
+    await page.addInitScript(() => localStorage.setItem('unxo-wallet-provider', JSON.stringify({ id: 'test-wallet-0', name: 'MetaMask' })));
+    await buy(page.request, wallet, 1);
+    await page.goto('/referrals');
+    const panel = page.getByTestId('upgrade-reserve');
+    await expect(panel).toBeVisible();
+    const abandoned = await post(page.request, '/api/referrals/reserve/prepare', { action: 'deposit', level: 2, amount: '1', requestKey: randomUUID() });
+    expect(abandoned.status(), await abandoned.text()).toBe(200);
+    await page.reload();
+    await panel.getByRole('button', { name: 'Dismiss unsigned request', exact: true }).click();
+    await expect(panel.getByRole('button', { name: 'Dismiss unsigned request', exact: true })).toHaveCount(0);
+    await panel.getByRole('button', { name: 'Use one eighth of the level price: 2.5 tUSDT', exact: true }).click();
+    await page.evaluate(() => { (window as any).rejectWallet = true; });
+    await panel.getByRole('button', { name: 'Deposit and lock funds', exact: true }).click();
+    await expect(panel.getByRole('button', { name: 'Resume wallet action', exact: true })).toBeVisible();
+    await page.reload();
+    await panel.getByRole('button', { name: 'Resume wallet action', exact: true }).click();
+    await expect(panel.getByTestId('reserve-balance')).toContainText('2.5 of 20.0');
+    await page.reload(); await expect(panel.getByTestId('reserve-balance')).toContainText('2.5 of 20.0');
+    await panel.getByRole('button', { name: 'Approve automatic upgrade', exact: true }).click();
+    await expect(panel).toContainText('The token approval is ready.');
+    await panel.locator('#reserve-amount').fill('17.5');
+    await panel.getByRole('button', { name: 'Deposit and lock funds', exact: true }).click();
+    await expect(panel.getByTestId('reserve-balance')).toContainText('20.0 of 20.0');
+    await page.screenshot({ path: 'test-results/upgrade-reserve-funded.png', fullPage: true });
+    const token = new Contract(process.env.NUXT_EVM_TOKEN_ADDRESS!, ['function balanceOf(address) view returns(uint256)', 'function transfer(address,uint256) returns(bool)'], provider);
+    await (await token.connect(wallet).getFunction('transfer')(Wallet.createRandom().address, await token.getFunction('balanceOf')(wallet.address))).wait();
+    const slot = await database.one('SELECT id FROM matrix_slots WHERE user_id=$1 AND level=1 AND cycle=0', user.id);
+    // Isolate the existing worker with a completed-cycle job. Bracket completion
+    // and rebirth ordering are covered by the matrix/contract suites separately.
+    await database.execute("INSERT INTO referral_auto_upgrades(cycle_id,user_id,level,source,source_level,slot_id,created_at) VALUES($1,$2,2,'matrix',1,$1,$3)", slot!.id, user.id, new Date().toISOString());
+    await expect.poll(async () => (await (await page.request.get('/api/referrals/program')).json()).currentLevel, { timeout: 45000 }).toBe(2);
+    const purchase = await database.one("SELECT payload,transaction_hash,status FROM referral_chain_purchases WHERE user_id=$1 AND level=2", user.id);
+    expect(purchase!.status).toBe('confirmed');
+    expect(purchase!.payload.reserveFunding.address).toBe(process.env.NUXT_REFERRAL_RESERVE_ADDRESS);
+    expect((await provider.getTransaction(purchase!.transaction_hash))!.to).toBe(process.env.NUXT_REFERRAL_RESERVE_ADDRESS);
+    const reserve = new Contract(process.env.NUXT_REFERRAL_RESERVE_ADDRESS!, ['function reserved(address,uint8) view returns(uint256)'], provider);
+    expect(await reserve.getFunction('reserved')(wallet.address, 2)).toBe(0n);
+    expect(await token.getFunction('balanceOf')(wallet.address)).toBe(0n);
+    await page.reload(); await expect(page.getByTestId('referral-level')).toContainText('2');
+    await page.screenshot({ path: 'test-results/upgrade-reserve.png', fullPage: true });
+  } finally { await database.close(); provider.destroy(); }
+});
 test.beforeEach(async () => {
   // Authentication scenarios share one disposable server/IP. Keep each case's
   // rate-limit budget independent without changing production limits.
