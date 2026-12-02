@@ -1,9 +1,9 @@
 <script setup lang="ts">
 const network = usePolygonNetwork();
-import { remainingLevelPrice } from "#shared/compensation";
+import { remainingLevelPrice, programApprovalLimits } from "#shared/compensation";
 import type { ReferralProgram } from "#shared/referral";
 import type { ChainPurchaseStatus, ReferralChainStatus } from "#shared/referral-contract";
-import type { ExternalPurchase } from "#shared/connected-wallet";
+import type { PreparedExternalPurchase } from "#shared/connected-wallet";
 import { formatUsdt } from "#shared/plan";
 const automaticApproval = ref(true);
 const props = defineProps<{ program: ReferralProgram | null; chain: ReferralChainStatus | null }>();
@@ -17,6 +17,7 @@ const stage = ref(""), requestKey = ref("");
 const pending = computed(() => props.chain?.pending ?? (current.value?.status === "pending" || current.value?.status === "awaiting_signature" ? current.value : null));
 const canAfford = computed(() => props.chain?.balance !== null && Number(props.chain?.balance) >= (props.program?.nextPrice ?? 10));
 const canPurchase = computed(() => props.program?.purchaseAccess?.allowed === true);
+const approvalLimits = computed(() => programApprovalLimits(props.program?.nextLevel || 1));
 let timer: ReturnType<typeof setInterval> | undefined;
 let refreshing = false;
 watch(() => props.program?.currentLevel, () => { requestKey.value = ""; });
@@ -40,7 +41,15 @@ async function purchase() {
   try {
     await refreshWallet(); await assertConnected();
     requestKey.value ||= crypto.randomUUID();
-    const prepared = await $fetch<ExternalPurchase>("/api/referrals/chain/prepare", { method: "POST",body: { level: props.program.nextLevel,requestKey: requestKey.value, automaticApproval: automaticApproval.value } });
+    const level = props.program.nextLevel, key = requestKey.value;
+    const prepare = () => $fetch<PreparedExternalPurchase>("/api/referrals/chain/prepare", { method: "POST",body: { level,requestKey: key, automaticApproval: automaticApproval.value } });
+    let prepared = await prepare();
+    while ('authorizationRequired' in prepared) {
+      stage.value = t('connected.signApproval');
+      for (const call of prepared.calls) { const tx = await send(call); await tx.wait(); }
+      // The server issues the purchase quote only after these allowances are mined.
+      prepared = await prepare();
+    }
     current.value = prepared.status;
     for (const call of prepared.calls) {
       stage.value = call.stage === "purchase" ? t('connected.signPurchase') : t('connected.signApproval');
@@ -71,7 +80,8 @@ onBeforeUnmount(() => clearInterval(timer));
     <p v-if="error && !confirmOpen" class="auth-error" role="alert">{{ error }}</p><button class="text-action" :disabled="busy" @click="refresh">{{ t('onchain.refresh') }}</button>
     <ModalTransition><AppModal v-if="confirmOpen" :title="t('onchain.confirmTitle')" @close="!busy && (confirmOpen = false)"><div class="admin-dialog referral-purchase-dialog"><h2>{{ t('onchain.confirmTitle') }}</h2><p>{{ t('connected.confirmInWallet') }}</p>
       <dl class="admin-details"><div><dt>{{ t('referral.levelPrice') }}</dt><dd>{{ formatUsdt(program?.nextPrice || 10) }} {{ chain?.tokenSymbol }}</dd></div><div><dt>{{ t('onchain.network') }}</dt><dd>{{ network.name }} · {{ network.chainId }}</dd></div></dl>
-      <label class="admin-checkbox"><input v-model="automaticApproval" type="checkbox" :disabled="busy" /><span>{{ t('matrix.autoApproval', { amount: formatUsdt(remainingLevelPrice(program?.nextLevel || 1)), symbol: chain?.tokenSymbol || 'USDT' }) }}</span></label><p>{{ t('matrix.approvalHint') }}</p><p v-if="stage" role="status">{{ stage }}</p><p v-if="error" class="auth-error" role="alert">{{ error }}</p>
+      <p v-if="chain?.automaticReserve" data-testid="required-program-approval">{{ t('matrix.requiredApproval', { reserve: formatUsdt(approvalLimits.reserve), purchase: formatUsdt(approvalLimits.purchase), symbol: chain?.tokenSymbol || 'USDT' }) }}</p>
+      <template v-else><label class="admin-checkbox"><input v-model="automaticApproval" type="checkbox" :disabled="busy" /><span>{{ t('matrix.autoApproval', { amount: formatUsdt(remainingLevelPrice(program?.nextLevel || 1)), symbol: chain?.tokenSymbol || 'USDT' }) }}</span></label><p>{{ t('matrix.approvalHint') }}</p></template><p v-if="stage" role="status">{{ stage }}</p><p v-if="error" class="auth-error" role="alert">{{ error }}</p>
       <button class="button button-orange" :disabled="busy || !canPurchase || !matches" @click="purchase">{{ busy ? t('connected.checkWallet') : t('connected.signPurchase') }}</button>
     </div></AppModal></ModalTransition>
   </div>

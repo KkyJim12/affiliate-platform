@@ -1,8 +1,11 @@
 # Binary matrix and unilevel payments (distribution version 5)
 
-Optional [upgrade savings](upgrade-reserve.md) can fund next-level purchases through
-a separate reserve contract while retaining the existing distributor and state.
-Deposits are voluntary; this does not automatically withhold commissions.
+[Automatic upgrade savings](upgrade-reserve.md) can fund next-level purchases
+through a separate version-2 reserve while retaining the existing distributor
+and state. After wallet approval, each eligible last-row commission locks the
+next level price / 8 in that reserve. The main contract continues paying wallets
+first; collection requires available tokens and allowance. No main-contract edit
+or replacement is required for a compatible version-5 distributor.
 
 [ภาษาไทย](th/matrix-payments.md) · [Documentation index](README.md) · [Deploy contracts](en/deploy-contracts.md)
 

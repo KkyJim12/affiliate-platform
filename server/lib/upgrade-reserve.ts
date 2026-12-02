@@ -2,6 +2,7 @@ import { Contract, Interface, ZeroAddress, formatUnits, getAddress, parseUnits }
 import { upgradeReserveAbi } from "../../shared/upgrade-reserve.ts";
 import type { UpgradeReserveStatus } from "../../shared/upgrade-reserve.ts";
 import type { ReferralChainClient } from "./referral-chain.ts";
+import { remainingLevelPrice, ledgerScale, programApprovalLimits } from "../../shared/compensation.ts";
 
 export const reserveInterface = new Interface(upgradeReserveAbi);
 const approvalInterface = new Interface(["function approve(address,uint256) returns (bool)"]);
@@ -23,12 +24,37 @@ export async function checkedReserve(reader: ReferralChainClient, address: strin
   if (normalized === ZeroAddress || await reader.provider.getCode(normalized) === "0x") throw new Error("Upgrade reserve is not deployed.");
   const reserve = new Contract(normalized, upgradeReserveAbi, reader.provider);
   const [version, distributor, token] = await Promise.all([reserve.getFunction("reserveVersion")(), reserve.getFunction("distributor")(), reserve.getFunction("paymentToken")()]);
-  if (version !== 1n || getAddress(distributor) !== getAddress(reader.config.contractAddress)
+  if (version !== 1n && version !== 2n || getAddress(distributor) !== getAddress(reader.config.contractAddress)
     || getAddress(token) !== getAddress(reader.config.tokenAddress)) throw new Error("Upgrade reserve configuration does not match the distributor.");
   return reserve;
 }
 
-export async function reserveStatus(reader: ReferralChainClient, member: string): Promise<UpgradeReserveStatus> {
+/** null means legacy mode; [] means the mandatory program is already authorized. */
+export async function requiredPurchaseApprovalCalls(reader: ReferralChainClient, member: string, level: number) {
+  if (!reader.config.reserveAddress) return null;
+  const reserve = await checkedReserve(reader, reader.config.reserveAddress);
+  if (await reserve.getFunction("reserveVersion")() !== 2n) return null;
+  const limits = programApprovalLimits(level);
+  const decimals: bigint = await reader.token.getFunction("decimals")();
+  const multiplier = 10n ** (decimals - 6n);
+  const calls: { stage: string; to: string; data: string; gasLimit: bigint }[] = [];
+  for (const item of [
+    { spender: reader.config.reserveAddress, limit: limits.reserve, stage: "reserve_approval" },
+    { spender: reader.config.contractAddress, limit: limits.purchase, stage: "approval" },
+  ]) {
+    if (item.limit === 0) continue;
+    const limit = BigInt(item.limit * ledgerScale) * multiplier;
+    const allowance: bigint = await reader.token.getFunction("allowance")(member, item.spender);
+    if (allowance >= limit) continue;
+    for (const value of allowance > 0n ? [0n, limit] : [limit]) calls.push({
+      stage: value === 0n ? `${item.stage}_reset` : item.stage, to: getAddress(reader.config.tokenAddress),
+      data: approvalInterface.encodeFunctionData("approve", [item.spender, value]), gasLimit: 60_000n,
+    });
+  }
+  return calls;
+}
+
+export async function reserveStatus(reader: ReferralChainClient, member: string, currentLevel?: number): Promise<UpgradeReserveStatus> {
   const address = reader.config.reserveAddress;
   if (!address) return { configured: false, address: null, symbol: "USDT", decimals: 6, levels: [] };
   const reserve = await checkedReserve(reader, address);
@@ -40,7 +66,37 @@ export async function reserveStatus(reader: ReferralChainClient, member: string)
     const [amount, price] = await Promise.all([reserve.getFunction("reserved")(member, level, { blockTag }), reader.contract.getFunction("priceForLevel")(level, { blockTag })]);
     return { level, amount: formatUnits(amount, decimals), price: formatUnits(price, decimals), refundable: amount > 0n && owned >= BigInt(level) };
   }));
-  return { configured: true, address: getAddress(address), symbol: String(symbol).slice(0,24), decimals: Number(decimals), levels };
+  const version: bigint = await reserve.getFunction("reserveVersion")({ blockTag });
+  const ownedLevel = Math.max(Number(owned), currentLevel ?? 0);
+  const nextLevel = ownedLevel > 0 && ownedLevel < 15 ? ownedLevel + 1 : null;
+  const [collectionAllowance, upgradeAllowance] = await Promise.all([
+    reader.token.getFunction("allowance")(member, address, { blockTag }),
+    reader.token.getFunction("allowance")(member, reader.config.contractAddress, { blockTag }),
+  ]);
+  const price: bigint = nextLevel ? await reader.contract.getFunction("priceForLevel")(nextLevel, { blockTag }) : 0n;
+  const limit = nextLevel ? BigInt(remainingLevelPrice(nextLevel) * ledgerScale) * 10n ** BigInt(Number(decimals) - 6) : 0n;
+  return { configured: true, address: getAddress(address), symbol: String(symbol).slice(0,24), decimals: Number(decimals), levels,
+    automation: { supported: version === 2n, nextLevel, installment: formatUnits(price / 8n, decimals), approvalLimit: formatUnits(limit, decimals),
+      collectionApproved: collectionAllowance >= price / 8n && price > 0n, upgradeApproved: upgradeAllowance >= price && price > 0n, queued: 0, pending: 0 } };
+}
+
+export async function automaticReserveApprovalCalls(reader: ReferralChainClient, member: string, nextLevel: number) {
+  if (!reader.config.reserveAddress || !Number.isInteger(nextLevel) || nextLevel < 2 || nextLevel > 15)
+    throw new Error("Activate level 1 before enabling automatic upgrades.");
+  const reserve = await checkedReserve(reader, reader.config.reserveAddress);
+  if (await reserve.getFunction("reserveVersion")() !== 2n) throw new Error("Deploy the automatic reserve before enabling collection.");
+  const decimals: bigint = await reader.token.getFunction("decimals")();
+  // Finite, disclosed approvals cover the remaining upgrade prices. Rebirths
+  // share the distributor allowance and may eventually require renewal.
+  const limit = BigInt(remainingLevelPrice(nextLevel) * ledgerScale) * 10n ** (decimals - 6n);
+  const calls = [];
+  for (const spender of [reader.config.reserveAddress, reader.config.contractAddress]) {
+    const allowance: bigint = await reader.token.getFunction("allowance")(member, spender);
+    if (allowance >= limit) continue;
+    for (const value of allowance > 0n ? [0n, limit] : [limit]) calls.push({ from: member, to: getAddress(reader.config.tokenAddress),
+      chainId: reader.chainId, value: "0", gasLimit: "60000", data: approvalInterface.encodeFunctionData("approve", [spender, value]) });
+  }
+  return calls;
 }
 
 export async function prepareReserveCall(reader: ReferralChainClient, member: string, kind: "reserve_deposit" | "reserve_refund", level: number, amount?: unknown) {

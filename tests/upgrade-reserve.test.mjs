@@ -8,7 +8,7 @@ import { BrowserProvider, ContractFactory, Transaction, Wallet, ZeroAddress, Zer
 import { compileContracts } from '../scripts/lib/compile-contracts.mjs';
 import { deployReserve } from '../scripts/lib/reserve-deployment.mjs';
 import { ReferralChainClient, uplineHash } from '../server/lib/referral-chain.ts';
-import { distributorApprovalCalls, prepareReserveCall, reserveStatus, verifyReserveAction } from '../server/lib/upgrade-reserve.ts';
+import { automaticReserveApprovalCalls, distributorApprovalCalls, prepareReserveCall, reserveStatus, verifyReserveAction } from '../server/lib/upgrade-reserve.ts';
 
 const artifacts = compileContracts({ includeTests: true, includeReserve: true });
 async function fixture(decimals = 6) {
@@ -48,10 +48,137 @@ async function fixture(decimals = 6) {
     await (await token.connect(buyer).approve(config.reserveAddress, amount)).wait();
     return (await reserve.connect(buyer).deposit(level, amount)).wait();
   }
+  async function bottom(index, level = 1, qualified = true) {
+    const signer = await provider.getSigner(index + 3), buyerAddress = await signer.getAddress();
+    const p = await payload(level, false);
+    p.uplines = [...p.uplines]; p.uplines[2] = member;
+    Object.assign(p.quote, { buyer: buyerAddress, uplinesHash: uplineHash(p.uplines), qualifiedMask: qualified ? 4 : 0 });
+    p.signature = await client.sign(p.quote);
+    const price = await distributor.priceForLevel(level);
+    await (await token.mint(buyerAddress, price)).wait();
+    await (await token.connect(signer).approve(config.contractAddress, price)).wait();
+    await (await distributor.connect(signer).purchase(p.quote, p.uplines, p.signature)).wait();
+    return p;
+  }
   await buy(1);
-  return { connection, provider, owner, buyer, stranger, member, fee, token, distributor, reserve, config, client, unit, payload, buy, deposit,
+  return { connection, provider, owner, buyer, stranger, member, fee, token, distributor, reserve, config, client, unit, payload, buy, deposit, bottom,
     close: async () => { provider.destroy(); await connection.close(); } };
 }
+
+for (const decimals of [6, 18]) test(`eight approved last-row payments automatically lock price / 8 and fund the unchanged distributor (${decimals} decimals)`, async () => {
+  const f = await fixture(decimals);
+  try {
+    assert.equal(await f.distributor.distributionVersion(), 5n);
+    const codeBefore = await f.provider.getCode(f.config.contractAddress);
+    const calls = await automaticReserveApprovalCalls(f.client, f.member, 2);
+    assert.equal(calls.length, 2);
+    for (const call of calls) await (await f.buyer.sendTransaction({ to: call.to, data: call.data })).wait();
+    for (let i = 0; i < 8; ++i) {
+      const p = await f.bottom(i);
+      const before = await f.token.balanceOf(f.member);
+      const collection = await f.client.prepareReserveCollection(f.config.reserveAddress, p.quote.id, f.member, 1);
+      await f.client.broadcast(collection.transaction.raw, f.config.reserveAddress);
+      const receipt = await f.client.verifyReserveCollection(collection.transaction.hash, collection.payload);
+      assert.equal(receipt.status, 'confirmed'); assert.equal(receipt.amount, String(5n * f.unit / 2n));
+      assert.equal(await f.token.balanceOf(f.member), before - 5n * f.unit / 2n);
+      assert.equal(await f.reserve.reserved(f.member, 2), BigInt(i + 1) * 5n * f.unit / 2n);
+      await f.client.broadcast(collection.transaction.raw, f.config.reserveAddress);
+      await assert.rejects(f.reserve.collect(collection.payload.proof, collection.payload.signature));
+      await assert.rejects(f.client.verifyReserveCollection(collection.transaction.hash, { ...collection.payload, proof: { ...collection.payload.proof, member: f.fee } }), /authorization/);
+    }
+    await (await f.token.connect(f.buyer).transfer(f.fee, await f.token.balanceOf(f.member))).wait();
+    const p = await f.payload(2), [tx] = await f.client.prepareAutoUpgrade(p, decimals);
+    await f.client.broadcast(tx.raw, f.config.reserveAddress);
+    assert.equal((await f.client.verifyPurchase(tx.hash, p)).status, 'confirmed');
+    assert.equal(await f.distributor.levelOf(f.member), 2n);
+    assert.equal(await f.token.balanceOf(f.member), 0n);
+    assert.equal(await f.reserve.totalReserved(), 0n);
+    assert.equal(await f.provider.getCode(f.config.contractAddress), codeBefore);
+  } finally { await f.close(); }
+});
+
+test('automatic collection requires approval, qualification, a paid purchase and a valid bound authority proof', async () => {
+  const f = await fixture();
+  try {
+    const p = await f.bottom(0, 1, false);
+    const collection = await f.client.prepareReserveCollection(f.config.reserveAddress, p.quote.id, f.member, 1);
+    const call = (proof = collection.payload.proof, signature = collection.payload.signature) => f.reserve.collect(proof, signature);
+    await assert.rejects(call());
+    assert.equal(await f.reserve.collected(p.quote.id), false);
+    await (await f.token.connect(f.buyer).approve(f.config.reserveAddress, 20n * f.unit)).wait();
+    await assert.rejects(call()); // Held commissions still cannot be collected.
+    const qualification = await f.client.prepareQualification(f.member);
+    await f.client.broadcast(qualification.prepared[0].raw);
+    await assert.rejects(call({ ...collection.payload.proof, purchaseId: id('unpaid') }));
+    await assert.rejects(call({ ...collection.payload.proof, member: f.fee }));
+    await assert.rejects(call({ ...collection.payload.proof, sourceLevel: 2 }));
+    await assert.rejects(call({ ...collection.payload.proof, deadline: 1 }));
+    await assert.rejects(call({ ...collection.payload.proof, configNonce: '1' }));
+    const other = await new ContractFactory(artifacts.UpgradeReserve.abi, artifacts.UpgradeReserve.bytecode, f.owner).deploy(f.config.contractAddress);
+    await other.waitForDeployment(); await assert.rejects(other.collect(collection.payload.proof, collection.payload.signature));
+    await (await f.token.setBlocked(f.config.reserveAddress)).wait();
+    await assert.rejects(call()); assert.equal(await f.reserve.collected(p.quote.id), false);
+    assert.equal(await f.reserve.totalReserved(), 0n);
+    await (await f.token.setBlocked(ZeroAddress)).wait();
+    await (await call()).wait();
+    assert.equal(await f.reserve.reserved(f.member, 2), 5n * f.unit / 2n);
+    await assert.rejects(f.client.prepareReserveCollection(f.config.reserveAddress, p.quote.id, f.member, 15));
+  } finally { await f.close(); }
+});
+
+test('automatic collection caps the reserve and skips already-owned targets without taking wallet funds', async () => {
+  const f = await fixture();
+  try {
+    await f.deposit(20n * f.unit);
+    const p = await f.bottom(0), c = await f.client.prepareReserveCollection(f.config.reserveAddress, p.quote.id, f.member, 1);
+    const before = await f.token.balanceOf(f.member);
+    await (await f.reserve.collect(c.payload.proof, c.payload.signature)).wait();
+    assert.equal(await f.token.balanceOf(f.member), before); assert.equal(await f.reserve.totalReserved(), 20n * f.unit);
+    await f.buy(2);
+    const p2 = await f.bottom(1), c2 = await f.client.prepareReserveCollection(f.config.reserveAddress, p2.quote.id, f.member, 1);
+    const owned = await f.token.balanceOf(f.member);
+    await (await f.reserve.collect(c2.payload.proof, c2.payload.signature)).wait();
+    assert.equal(await f.token.balanceOf(f.member), owned);
+    await (await f.reserve.connect(f.buyer).refund(2)).wait();
+    assert.equal(await f.reserve.totalReserved(), 0n);
+  } finally { await f.close(); }
+});
+
+test('automatic collection recovery finds a gas-price replacement by its unique source purchase', async () => {
+  const f = await fixture();
+  try {
+    await (await f.token.connect(f.buyer).approve(f.config.reserveAddress, 20n * f.unit)).wait();
+    const p = await f.bottom(0), collection = await f.client.prepareReserveCollection(f.config.reserveAddress, p.quote.id, f.member, 1);
+    const original = Transaction.from(collection.transaction.raw);
+    const relayer = new Wallet(f.config.authorityPrivateKey, f.provider);
+    const replacement = await relayer.sendTransaction({ to: original.to, data: original.data, nonce: original.nonce,
+      gasLimit: original.gasLimit, type: 2, maxFeePerGas: original.maxFeePerGas * 2n,
+      maxPriorityFeePerGas: original.maxPriorityFeePerGas * 2n });
+    await replacement.wait();
+    assert.notEqual(replacement.hash, collection.transaction.hash);
+    const recovered = await f.client.verifyReserveCollection(collection.transaction.hash, collection.payload);
+    assert.equal(recovered.status, 'confirmed'); assert.equal(recovered.receipt.hash, replacement.hash);
+    assert.equal(await f.reserve.reserved(f.member, 2), 5n * f.unit / 2n);
+  } finally { await f.close(); }
+});
+
+test('automatic reserve upgrades wait for full savings instead of charging a wallet shortfall', async () => {
+  const f = await fixture();
+  try {
+    const p = await f.payload(2);
+    await (await f.token.connect(f.buyer).approve(f.config.contractAddress, 20n * f.unit)).wait();
+    await assert.rejects(f.client.prepareAutoUpgrade(p, 6), /reserve to be fully funded/);
+    await f.deposit(5n * f.unit);
+    await assert.rejects(f.client.prepareAutoUpgrade(p, 6), /reserve to be fully funded/);
+    assert.equal(await f.distributor.levelOf(f.member), 1n);
+    assert.equal(await f.reserve.reserved(f.member, 2), 5n * f.unit);
+    await f.deposit(15n * f.unit);
+    const [tx] = await f.client.prepareAutoUpgrade(p, 6);
+    await f.client.broadcast(tx.raw, f.config.reserveAddress);
+    assert.equal((await f.client.verifyPurchase(tx.hash, p)).status, 'confirmed');
+    assert.equal(await f.distributor.levelOf(f.member), 2n);
+  } finally { await f.close(); }
+});
 
 test('a full reserve upgrades the original member with no wallet funds and verifies/replays through the existing outbox', async () => {
   const f = await fixture();
@@ -183,6 +310,40 @@ test('reserve deployment previews without transactions and resumes one persisted
   } finally {
     await f.close();
     if (path.dirname(root) !== path.join(process.cwd(), '.data') || !path.basename(root).startsWith('reserve-deployment-test-')) throw new Error('Unexpected test directory');
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('reserve replacement preserves the main contract and refuses to strand deposits in the previous reserve', async () => {
+  const f = await fixture();
+  const root = await fs.mkdtemp(path.join(process.cwd(), '.data/reserve-replacement-test-'));
+  try {
+    const deployer = Wallet.createRandom();
+    await f.provider.send('hardhat_setBalance', [deployer.address, toBeHex(parseEther('100'))]);
+    await f.deposit(5n * f.unit);
+    await fs.writeFile(path.join(root, '.env'), `NUXT_REFERRAL_CONTRACT_ADDRESS=${f.config.contractAddress}\nNUXT_EVM_TOKEN_ADDRESS=${f.config.tokenAddress}\nNUXT_REFERRAL_RESERVE_ADDRESS=${f.config.reserveAddress}\n`);
+    const env = { NUXT_EVM_CHAIN_ID: '80002', NUXT_EVM_TOKEN_ADDRESS: f.config.tokenAddress, NUXT_REFERRAL_CONTRACT_ADDRESS: f.config.contractAddress,
+      NUXT_REFERRAL_RESERVE_ADDRESS: f.config.reserveAddress, REFERRAL_DEPLOYER_PRIVATE_KEY: deployer.privateKey,
+      NUXT_REFERRAL_MIN_CONFIRMATIONS: '1', RESERVE_MAX_DEPLOYMENT_COST_POL: '10' };
+    const options = { env, provider: f.provider, root, artifact: artifacts.UpgradeReserve };
+    await assert.rejects(deployReserve(options), /previous-reserve/);
+    const replacement = { ...options, previousReserve: f.config.reserveAddress };
+    const plan = await deployReserve(replacement);
+    assert.equal(plan.previousReserved, String(5n * f.unit));
+    assert.deepEqual(plan.deploys, ['UpgradeReserve']);
+    await assert.rejects(deployReserve({ ...replacement, broadcast: true }), /still holds member deposits/);
+    assert.equal(await f.provider.getTransactionCount(deployer.address), 0);
+    await f.buy(2); await (await f.reserve.connect(f.buyer).refund(2)).wait();
+    const result = await deployReserve({ ...replacement, broadcast: true });
+    assert.equal(result.distributor, f.config.contractAddress);
+    assert.notEqual(result.reserveAddress, f.config.reserveAddress);
+    assert.equal(await f.distributor.levelOf(f.member), 2n);
+    const environment = await fs.readFile(path.join(root, '.env'), 'utf8');
+    assert.ok(environment.includes(`NUXT_REFERRAL_CONTRACT_ADDRESS=${f.config.contractAddress}`));
+    assert.ok(environment.includes(`NUXT_EVM_TOKEN_ADDRESS=${f.config.tokenAddress}`));
+  } finally {
+    await f.close();
+    if (path.dirname(root) !== path.join(process.cwd(), '.data') || !path.basename(root).startsWith('reserve-replacement-test-')) throw new Error('Unexpected test directory');
     await fs.rm(root, { recursive: true, force: true });
   }
 });

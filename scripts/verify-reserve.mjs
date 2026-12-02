@@ -11,7 +11,12 @@ try {
   if (process.argv.slice(2).some(arg => arg !== '--dry-run')) throw new Error('Usage: reserve verify -- [--dry-run]');
   const network = polygonNetwork(process.env.NUXT_EVM_CHAIN_ID || process.env.NUXT_PUBLIC_CHAIN_ID);
   const distributor = getAddress(process.env.NUXT_REFERRAL_CONTRACT_ADDRESS || ''), address = getAddress(process.env.NUXT_REFERRAL_RESERVE_ADDRESS || '');
-  const directory = path.join('.data/contracts/upgrade-reserve', `${network.chainId}-${distributor}`);
+  const base = path.join('.data/contracts/upgrade-reserve', `${network.chainId}-${distributor}`);
+  const directory = [path.join(base, 'v2'), base].find(candidate => {
+    try { return getAddress(JSON.parse(fs.readFileSync(path.join(candidate, 'deployment-progress.json'), 'utf8')).transaction.address) === address; }
+    catch { return false; }
+  });
+  if (!directory) throw new Error('No matching reserve deployment record. Preserve the original deployment files.');
   const progress = JSON.parse(fs.readFileSync(path.join(directory, 'deployment-progress.json'), 'utf8'));
   const artifact = JSON.parse(fs.readFileSync(path.join(directory, 'UpgradeReserve.json'), 'utf8'));
   const input = JSON.parse(fs.readFileSync(path.join(directory, 'standard-input.json'), 'utf8'));

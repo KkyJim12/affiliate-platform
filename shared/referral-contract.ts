@@ -59,6 +59,8 @@ export interface ChainPurchaseStatus {
 }
 
 export interface ReferralChainStatus {
+  automaticReserve?: boolean;
+  programAuthorizationRequired?: boolean;
   error?: string;
   mode: "contract" | "ledger";
   configured: boolean;

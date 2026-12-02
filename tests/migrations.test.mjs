@@ -17,6 +17,25 @@ import { runDailyBackup } from "../scripts/lib/database-backup.mjs";
 
 const sources = readMigrations();
 
+test('automatic reserve collections preserve source uniqueness and persist only one complete pending relayer outbox', () => isolated(async db => {
+  await migrate(db.pool, sources);
+  await db.execute("INSERT INTO users VALUES('auto-reserve-member','auto-reserve-member','hash',NULL,NULL,'2026-12-03')");
+  const address = `0x${'12'.repeat(20)}`;
+  await db.execute(`INSERT INTO referral_chain_purchases(id,user_id,request_key,level,amount,chain_id,
+    contract_address,token_address,buyer_address,fee_recipient_address,payload,status,created_at,updated_at)
+    VALUES('auto-reserve-source','auto-reserve-member','source',1,10000000,80002,$1,$1,$1,$1,'{}','confirmed','2026-12-03','2026-12-03')`, address);
+  const insert = (id, reserve) => db.execute(`INSERT INTO referral_reserve_collections(id,purchase_id,user_id,
+    member_address,source_level,target_level,chain_id,contract_address,token_address,reserve_address)
+    VALUES($1,'auto-reserve-source','auto-reserve-member',$2,1,2,80002,$2,$2,$3)`, id, address, reserve);
+  await insert('first', address);
+  await assert.rejects(insert('duplicate', address), /unique/i);
+  await assert.rejects(db.execute("UPDATE referral_reserve_collections SET status='pending' WHERE id='first'"), /check/i);
+  await db.execute("UPDATE referral_reserve_collections SET status='pending',payload='{}',raw_transaction='0x1234',transaction_hash='hash' WHERE id='first'");
+  await insert('other', `0x${'34'.repeat(20)}`);
+  await assert.rejects(db.execute("UPDATE referral_reserve_collections SET status='pending',payload='{}',raw_transaction='0x1234',transaction_hash='other-hash' WHERE id='other'"), /unique/i);
+  assert.equal((await db.one("SELECT COUNT(*) AS count FROM referral_reserve_collections WHERE status='pending'")).count, 1);
+}));
+
 test('upgrade reserve migration preserves wallet actions and accepts deposit and refund intents', () => isolated(async db => {
   await migrate(db.pool, sources.filter(item => item.name < '0027_'));
   await db.execute("INSERT INTO users VALUES('reserve-member','reserve-member','hash',NULL,NULL,'2026-12-02')");

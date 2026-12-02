@@ -4,7 +4,8 @@ import { purchaseTypes, qualificationTypes, referralContractAbi, type ChainPurch
 import { purchaseShares, shareRecipientIndex, remainingLevelPrice, ledgerScale } from "../../shared/compensation.ts";
 import { legacyPurchaseShares, version2PurchaseShares, version2RecipientDepth } from "./legacy-distribution.ts";
 import { polygonNetwork, type PolygonChainId } from "../../shared/evm-wallet.ts";
-import { checkedReserve, reserveInterface } from "./upgrade-reserve.ts";
+import { checkedReserve, reserveInterface, requiredPurchaseApprovalCalls } from "./upgrade-reserve.ts";
+import { collectionTypes, type ReserveCollectionPayload } from "../../shared/upgrade-reserve.ts";
 
 export const tokenAbi = ["function decimals() view returns (uint8)", "function symbol() view returns (string)",
   "function balanceOf(address) view returns (uint256)", "function allowance(address,address) view returns (uint256)",
@@ -123,6 +124,13 @@ export class ReferralChainClient {
     const allowance: bigint = await this.token.getFunction("allowance")(buyer, this.config.contractAddress);
     const calls: { stage: string; to: string; data: string; gasLimit: bigint }[] = [];
     const tokenInterface = new Interface(tokenAbi);
+    const mandatory = await requiredPurchaseApprovalCalls(this, buyer, payload.quote.level);
+    if (mandatory !== null) {
+      calls.push(...mandatory);
+      calls.push({ stage: "purchase", to: this.config.contractAddress,
+        data: distributorInterface.encodeFunctionData("purchase", [payload.quote, payload.uplines, payload.signature]), gasLimit: purchaseGasLimit });
+      return calls;
+    }
     const approval = payload.automaticApproval ? BigInt(remainingLevelPrice(payload.quote.level) * ledgerScale) * 10n ** BigInt(decimals - 6) : price;
     if (allowance < approval) {
       if (allowance > 0n) calls.push({ stage: "approval_reset", to: this.config.tokenAddress, data: tokenInterface.encodeFunctionData("approve", [this.config.contractAddress, 0]), gasLimit: approvalGasLimit });
@@ -141,6 +149,8 @@ export class ReferralChainClient {
     if (!payload.rebirth && this.config.reserveAddress) {
       const reserve = await checkedReserve(this, this.config.reserveAddress);
       const amount: bigint = await reserve.getFunction("reserved")(payload.quote.buyer, payload.quote.level);
+      if (await reserve.getFunction("reserveVersion")() === 2n && amount < price)
+        throw new Error("Waiting for the next-level reserve to be fully funded.");
       if (amount > 0n) payload.reserveFunding = { address: getAddress(this.config.reserveAddress), amount: amount.toString() };
     }
     const funding = payload.reserveFunding ? BigInt(payload.reserveFunding.amount) : 0n;
@@ -155,6 +165,50 @@ export class ReferralChainClient {
   async prepareFeeUpdate(owner: Wallet, recipient: string, maxGasFee: bigint) {
     return this.prepareBatch(owner, [{ stage: "fee_update", to: this.config.contractAddress,
       data: distributorInterface.encodeFunctionData("setFeeRecipient", [getAddress(recipient)]), gasLimit: 100_000n }], maxGasFee);
+  }
+
+  async prepareReserveCollection(address: string, purchaseId: string, member: string, sourceLevel: number) {
+    const reserve = await checkedReserve(this, address);
+    if (await reserve.getFunction("reserveVersion")() !== 2n || sourceLevel < 1 || sourceLevel >= 15)
+      throw new Error("Automatic reserve locking is unavailable.");
+    const block = await this.provider.getBlock("latest");
+    if (!block) throw new Error("Chain head unavailable.");
+    const proof = { purchaseId, member: getAddress(member), sourceLevel,
+      configNonce: String(await this.contract.getFunction("configNonce")()), deadline: block.timestamp + 3600 };
+    const signature = await this.authority.signTypedData({ name: "UNXO Upgrade Reserve", version: "2",
+      chainId: this.chainId, verifyingContract: address }, collectionTypes, proof);
+    const payload: ReserveCollectionPayload = { address: getAddress(address), createdBlock: block.number, proof, signature };
+    const [transaction] = await this.prepareBatch(this.authority, [{ stage: "reserve_collection", to: address,
+      data: reserveInterface.encodeFunctionData("collect", [proof, signature]), gasLimit: 300_000n }]);
+    return { payload, transaction: transaction! };
+  }
+
+  async verifyReserveCollection(hash: string, payload: ReserveCollectionPayload) {
+    await checkedReserve(this, payload.address);
+    let receipt = await this.finalizedReceipt(hash);
+    if (!receipt && await new Contract(payload.address, reserveInterface, this.provider).getFunction("collected")(payload.proof.purchaseId)) {
+      const head = await this.provider.getBlockNumber();
+      for (let from = payload.createdBlock; from <= head; from += 2000) {
+        const logs = await this.provider.getLogs({ address: payload.address, fromBlock: from, toBlock: Math.min(head, from + 1999),
+          topics: [reserveInterface.getEvent("AutomaticallyLocked")!.topicHash, payload.proof.purchaseId] });
+        if (logs[0]) { receipt = await this.finalizedReceipt(logs[0].transactionHash); break; }
+      }
+    }
+    if (!receipt) return null;
+    const tx = await this.provider.getTransaction(receipt.hash);
+    if (!tx || tx.chainId !== BigInt(this.chainId) || tx.value !== 0n || !tx.to || getAddress(tx.to) !== getAddress(payload.address)
+      || tx.data !== reserveInterface.encodeFunctionData("collect", [payload.proof, payload.signature]))
+      throw new Error("Reserve collection does not match its authorization.");
+    if (receipt.status !== 1) return { status: "failed" as const, receipt, amount: "0" };
+    const events = receipt.logs.filter(log => getAddress(log.address) === getAddress(payload.address)).flatMap(log => {
+      try { const event = reserveInterface.parseLog(log); return event?.name === "AutomaticallyLocked" ? [event] : []; } catch { return []; }
+    });
+    const max: bigint = await this.contract.getFunction("priceForLevel")(payload.proof.sourceLevel + 1);
+    if (events.length !== 1 || events[0]!.args.purchaseId !== payload.proof.purchaseId
+      || getAddress(events[0]!.args.member) !== getAddress(payload.proof.member)
+      || Number(events[0]!.args.level) !== payload.proof.sourceLevel + 1 || events[0]!.args.amount > max / 8n)
+      throw new Error("Invalid reserve collection receipt.");
+    return { status: "confirmed" as const, receipt, amount: events[0]!.args.amount.toString() as string };
   }
 
   async prepareQualification(member: string) {

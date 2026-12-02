@@ -10,13 +10,11 @@ const { matches, assertConnected, send, failureMessage } = useConnectedWallet();
 const { submit, recover } = useWalletTransactions();
 const { refreshBalances } = useEvmWallet();
 const status = ref<UpgradeReserveStatus | null>(null), operations = ref<ExternalOperation[]>([]);
-const busy = ref(false), error = ref(""), notice = ref(""), amount = ref("");
-const selected = ref(String(Math.max(2, props.program?.nextLevel ?? 2)));
-const selectedReserve = computed(() => status.value?.levels.find(row => row.level === Number(selected.value)));
+const busy = ref(false), error = ref(""), notice = ref("");
+const selectedReserve = computed(() => status.value?.levels.find(row => row.level === props.program?.nextLevel));
 const pending = computed(() => operations.value.find(row => row.status === "pending" || row.status === "awaiting_signature"));
-const options = computed(() => status.value?.levels.filter(row => row.level > (props.program?.currentLevel ?? 0)).map(row => ({ value: String(row.level), label: t('reserve.level', { level: row.level }) })) ?? []);
-const installment = computed(() => selectedReserve.value ? Math.max(0, Math.min(Number(selectedReserve.value.price) / 8, Number(selectedReserve.value.price) - Number(selectedReserve.value.amount))).toFixed(6).replace(/\.?0+$/, "") : "0");
-watch(options, rows => { if (rows.length && !rows.some(row => row.value === selected.value)) selected.value = rows[0]!.value; });
+const enabled = computed(() => !!status.value?.automation?.collectionApproved && !!status.value?.automation?.upgradeApproved);
+const progress = computed(() => selectedReserve.value ? Math.min(100, Number(selectedReserve.value.amount) / Number(selectedReserve.value.price) * 100) : 0);
 let timer: ReturnType<typeof setInterval> | undefined;
 let refreshing = false;
 async function refresh() {
@@ -41,12 +39,12 @@ async function act(action: "deposit" | "refund", level: number, existing?: Exter
   try {
     await assertConnected();
     const prepared = await $fetch<{ operation: ExternalOperation; approvals: WalletCall[] }>("/api/referrals/reserve/prepare", {
-      method: "POST", body: { action, level, amount: existing?.amount ?? amount.value, requestKey: existing?.requestKey ?? crypto.randomUUID() },
+      method: "POST", body: { action, level, amount: existing?.amount, requestKey: existing?.requestKey ?? crypto.randomUUID() },
     });
     if (prepared.operation.status === "awaiting_signature") {
       for (const call of prepared.approvals) { const tx = await send(call); await tx.wait(); }
       await submit(prepared.operation.id, "operation", prepared.operation.call);
-      notice.value = t('reserve.submitted'); amount.value = "";
+      notice.value = t('reserve.submitted');
     }
     await refresh(); void refreshBalances(true);
   } catch (failure) { error.value = failureMessage(failure); await refresh(); }
@@ -56,15 +54,16 @@ async function approve() {
   busy.value = true; error.value = ""; notice.value = "";
   try {
     await assertConnected();
-    const result = await $fetch<{ calls: WalletCall[] }>("/api/referrals/reserve/approval", { method: "POST", body: { level: Number(selected.value) } });
+    const result = await $fetch<{ calls: WalletCall[] }>("/api/referrals/reserve/approval", { method: "POST", body: { automatic: true } });
     for (const call of result.calls) { const tx = await send(call); await tx.wait(); }
     notice.value = t('reserve.approved');
+    await refresh();
   } catch (failure) { error.value = failureMessage(failure); }
   finally { busy.value = false; }
 }
 function resume(item: ExternalOperation) {
   // The server restores the level and amount from the saved intent.
-  void act(item.kind === 'reserve_refund' ? 'refund' : 'deposit', Number(selected.value), item);
+  void act(item.kind === 'reserve_refund' ? 'refund' : 'deposit', props.program?.nextLevel ?? 2, item);
 }
 async function dismiss() {
   if (!pending.value || busy.value) return;
@@ -73,27 +72,32 @@ async function dismiss() {
   catch (failure) { error.value = failureMessage(failure); }
   finally { busy.value = false; }
 }
-onMounted(() => { void refresh(); timer = setInterval(() => { if (!busy.value) void refresh(); }, 15_000); });
+onMounted(() => { void refresh(); timer = setInterval(() => { if (!busy.value) void refresh(); }, 2_000); });
 onBeforeUnmount(() => clearInterval(timer));
 </script>
 
 <template>
   <section v-if="status?.configured" class="upgrade-reserve" data-testid="upgrade-reserve">
     <h3>{{ t('reserve.title') }}</h3>
-    <p>{{ t('reserve.hint') }}</p>
-    <p>{{ t('reserve.lockHint') }}</p>
+    <p>{{ t('reserve.autoHint') }}</p>
+    <p v-if="!status.automation?.supported" class="auth-error" role="status">{{ t('reserve.updateRequired') }}</p>
+    <template v-else>
+      <p class="automation-state" :class="{ enabled }" data-testid="reserve-automation-state">{{ t(enabled ? 'reserve.enabled' : 'reserve.approvalRequired') }}</p>
+      <div v-if="selectedReserve" class="reserve-progress" data-testid="reserve-progress">
+        <strong>{{ t('reserve.level', { level: selectedReserve.level }) }}</strong>
+        <p data-testid="reserve-balance">{{ t('reserve.balance', { amount: selectedReserve.amount, price: selectedReserve.price, symbol: status.symbol }) }}</p>
+        <div class="progress-track" role="progressbar" :aria-valuenow="progress" aria-valuemin="0" aria-valuemax="100" :aria-label="t('reserve.title')"><span :style="{ width: `${progress}%` }" /></div>
+        <p>{{ t('reserve.autoInstallment', { amount: status.automation.installment, symbol: status.symbol }) }}</p>
+      </div>
+      <p>{{ t('reserve.autoLockHint') }}</p>
+      <p v-if="status.automation.queued || status.automation.pending" data-testid="reserve-collection-queue">{{ t('reserve.collectionQueue', { queued: status.automation.queued, pending: status.automation.pending }) }}</p>
+      <template v-if="status.automation.nextLevel && !enabled">
+        <p>{{ t('reserve.autoApprovalHint', { amount: status.automation.approvalLimit, symbol: status.symbol }) }}</p>
+        <button class="button button-orange" :disabled="busy || !matches || !!pending" @click="approve">{{ t('reserve.enable') }}</button>
+      </template>
+      <p v-else-if="!status.automation.nextLevel && (props.program?.currentLevel ?? 0) === 0">{{ t('reserve.activateFirst') }}</p>
+    </template>
     <a :href="`${network.explorerUrl}/address/${status.address}`" target="_blank" rel="noopener noreferrer">{{ t('reserve.viewContract') }}</a>
-    <div v-if="options.length" class="reserve-form">
-      <label for="reserve-level">{{ t('reserve.target') }}</label>
-      <AppDropdown id="reserve-level" v-model="selected" :options="options" :label="t('reserve.target')" :disabled="busy || !!pending" />
-      <p v-if="selectedReserve" data-testid="reserve-balance">{{ t('reserve.balance', { amount: selectedReserve.amount, price: selectedReserve.price, symbol: status.symbol }) }}</p>
-      <label for="reserve-amount">{{ t('reserve.amount') }}</label>
-      <input id="reserve-amount" v-model="amount" class="auth-input" inputmode="decimal" :disabled="busy || !!pending" autocomplete="off" />
-      <button class="text-action" :disabled="busy || !!pending || Number(installment) <= 0" @click="amount = installment">{{ t('reserve.installment', { amount: installment, symbol: status.symbol }) }}</button>
-      <button class="button button-orange" :disabled="busy || !matches || !amount || !!pending" @click="act('deposit', Number(selected))">{{ t('reserve.deposit') }}</button>
-      <p>{{ t('reserve.approvalHint') }}</p>
-      <button class="text-action" :disabled="busy || !matches" @click="approve">{{ t('reserve.approve') }}</button>
-    </div>
     <div v-for="row in status.levels.filter(item => Number(item.amount) > 0)" :key="row.level" class="reserve-row">
       <span>{{ t('reserve.level', { level: row.level }) }} · {{ row.amount }} {{ status.symbol }}</span>
       <button v-if="row.refundable" class="text-action" :disabled="busy || !matches || !!pending" @click="act('refund', row.level)">{{ t('reserve.refund') }}</button>
@@ -119,7 +123,10 @@ onBeforeUnmount(() => clearInterval(timer));
 .upgrade-reserve h3 { color: var(--text-primary); font-size: 16px; }
 .upgrade-reserve p { font-size: 13px; line-height: 1.6; }
 .upgrade-reserve a { color: var(--gold-text); font-size: 12px; text-decoration: underline; }
-.reserve-form { display: grid; gap: 10px; }
-.reserve-form label { font-size: 13px; }
+.automation-state { padding: 10px 12px; border-radius: 10px; background: var(--surface-secondary); }
+.automation-state.enabled { color: var(--success, #15806f); }
+.reserve-progress { display: grid; gap: 8px; }
+.progress-track { height: 8px; overflow: hidden; border-radius: 8px; background: var(--border); }
+.progress-track span { display: block; height: 100%; border-radius: inherit; background: var(--gold-text); transition: width .25s; }
 .reserve-row { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; font-size: 13px; }
 </style>

@@ -15,6 +15,8 @@ import { evmWalletFor } from "./evm-wallet";
 import { externalWalletMode } from "./wallet-mode";
 import { queuedReferralJobs, retryFailedReferralJobs } from "./referral-auto-retry";
 import { assertReferralPurchaseAllowed } from "./referral-purchase-access";
+import { processReserveCollections } from "../lib/reserve-collections";
+import { requiredPurchaseApprovalCalls } from "../lib/upgrade-reserve";
 
 export interface ChainPurchaseRow {
   id: string; user_id: string; level: number; amount: number; request_key: string;
@@ -60,7 +62,13 @@ export async function referralChainStatus(userId: string, includeGas = false): P
     const wallet = await evmWalletFor(userId);
     const program = wallet ? await referralProgram(userId) : null;
     const status = await reader.inspect(wallet?.address, program?.nextLevel, includeGas);
+    const authorization = wallet && program && program.currentLevel > 0 && program.currentLevel < 15
+      ? await requiredPurchaseApprovalCalls(reader, wallet.address, program.currentLevel) : null;
+    const automaticReserve = reader.config.reserveAddress
+      ? (await (await import('../lib/upgrade-reserve')).checkedReserve(reader, reader.config.reserveAddress)).getFunction('reserveVersion') : null;
+    const automatic = automaticReserve ? await automaticReserve() === 2n : false;
     return { ...base, configured: true, ready: !status.paused && !!wallet, contractAddress: getAddress(reader.config.contractAddress),
+      automaticReserve: automatic, programAuthorizationRequired: !!authorization?.length,
       tokenAddress: getAddress(reader.config.tokenAddress), feeRecipient: status.feeRecipient, owner: status.owner,
       balance: status.balance, gasBalance: status.gasBalance, gasBudget: status.gasBudget, tokenSymbol: status.tokenSymbol, currentLevel: status.currentLevel };
   } catch (error) { return { ...base, error: error instanceof Error && error.message.startsWith("Deploy the updated") ? error.message : "The referral contract is unavailable. Please try again later." }; }
@@ -250,6 +258,12 @@ export async function reconcilePendingChainOperations() {
     for (const row of updates) { try { await reconcileFeeUpdate(row); } catch { /* Preserve indeterminate transactions. */ } }
     await retryFailedReferralJobs();
     await processCommissionQualifications();
+    const reader = referralChainClient();
+    if (reader) {
+      const ready = await withWalletLock('referral-auto-upgrade-relayer', () => processReserveCollections(reader, db()))
+        .then(() => true).catch(() => false);
+      if (!ready) return;
+    }
     await processReferralAutoUpgrades();
   } finally { sweeping = false; }
 }
@@ -258,6 +272,7 @@ async function processCommissionQualifications() {
   const reader=referralChainClient();
   if(!reader) return;
   await withWalletLock('referral-auto-upgrade-relayer',async()=>{
+    if(await db().one("SELECT id FROM referral_reserve_collections WHERE status='pending' LIMIT 1")) return;
     const pending=await db().one<{id:string;contract_address:string;token_address:string;transaction_hash:string;raw_transaction:string;payload:QualificationPayload}>(
       "SELECT * FROM referral_qualification_transactions WHERE status='pending' LIMIT 1");
     if(pending) {
@@ -298,6 +313,7 @@ async function processReferralAutoUpgrades() {
   // One persisted relayer transaction at a time, across app instances. This
   // avoids reusing an authority nonce when broadcasting times out.
   await withWalletLock("referral-auto-upgrade-relayer", async () => {
+    if(await db().one("SELECT id FROM referral_reserve_collections WHERE status='pending' LIMIT 1")) return;
     if(await db().one("SELECT id FROM referral_qualification_transactions WHERE status='pending' LIMIT 1")) return;
     if (await db().one("SELECT id FROM referral_chain_purchases WHERE signing_mode = 'automatic' AND status = 'pending' LIMIT 1")) return;
     const jobs = await queuedReferralJobs();
@@ -316,6 +332,10 @@ async function processReferralAutoUpgrades() {
             return null;
           }
           if (job.kind === 'upgrade' && (program.nextLevel !== job.level || await db().one("SELECT cycle_id FROM referral_auto_upgrades WHERE cycle_id=$1 AND status<>'completed'",`rebirth:${job.cycle_id}`))) return null;
+          if (job.kind === 'upgrade' && await db().one(`SELECT id FROM referral_reserve_collections
+            WHERE user_id=$1 AND target_level=$2 AND status IN ('queued','pending')
+              AND lower(reserve_address)=lower($3) LIMIT 1`, job.user_id, job.level, reader.config.reserveAddress ?? ''))
+            throw new Error("Waiting for last-row commissions to be locked in the reserve.");
           if (await pendingChainPurchase(job.user_id)) return null;
           await assertNoPendingWalletOperation(job.user_id);
           const wallet = await evmWalletFor(job.user_id);

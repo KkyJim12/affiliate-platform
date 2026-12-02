@@ -15,8 +15,8 @@ export async function retryFailedReferralJobs(database = db()) {
 }
 
 export async function queuedReferralJobs(database = db()) {
-  // The worker runs every 15 seconds. Also enforce the delay when an admin
-  // refreshes status repeatedly, so a reverting contract cannot burn gas in a loop.
+  // The worker checks every 2 seconds, but purchase retries retain a 15-second
+  // cooldown so a reverting contract cannot burn gas on each tick or refresh.
   return database.all<ReferralJob>(`SELECT * FROM referral_auto_upgrades
     WHERE status='queued' AND (last_attempt_at IS NULL
       OR last_attempt_at::TIMESTAMPTZ <= CURRENT_TIMESTAMP - INTERVAL '15 seconds')

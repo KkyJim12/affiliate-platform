@@ -16,7 +16,7 @@ import { EvmSendClient, type SendPlan } from "../lib/evm-send";
 import { referralProgram } from "./referral";
 import { audit } from "./admin";
 import { assertReferralPurchaseAllowed } from "./referral-purchase-access";
-import { prepareReserveCall, verifyReserveAction } from "../lib/upgrade-reserve";
+import { prepareReserveCall, verifyReserveAction, requiredPurchaseApprovalCalls } from "../lib/upgrade-reserve";
 
 export async function connectedAddress(userId: string) {
   requireExternalWalletMode();
@@ -28,6 +28,13 @@ export async function prepareExternalPurchase(userId: string, level: number, req
   await assertReferralPurchaseAllowed(userId);
   const address = await connectedAddress(userId), reader = requireChainClient();
   return withWalletLock(userId, async () => {
+    const authorization = await requiredPurchaseApprovalCalls(reader, address, level);
+    if (authorization?.length) {
+      // Do not issue a signed purchase quote until required allowances are
+      // confirmed. A false/omitted client flag cannot opt out of this policy.
+      return { authorizationRequired: true as const, calls: authorization.map(call => ({ ...call,
+        from: address, value: "0", chainId: appNetwork().chainId, gasLimit: call.gasLimit.toString() })) };
+    }
     let row = await db().one<ChainPurchaseRow>("SELECT * FROM referral_chain_purchases WHERE user_id = $1 AND request_key = $2", userId, requestKey)
       ?? await pendingChainPurchase(userId);
     if (row) {
@@ -50,7 +57,7 @@ export async function prepareExternalPurchase(userId: string, level: number, req
         const id = randomUUID(), now = new Date().toISOString(), uplines = recipients.map(item => item.address);
         const quote = { ...await commissionAuthorization(userId,recipients,"external",level===1,db(),access.exempt), id: hashId(id), buyer: address, level, previousLevel: program.currentLevel, uplinesHash: uplineHash(uplines),
           feeRecipient: state.feeRecipient, configNonce: state.configNonce, deadline: block.timestamp + 600, matrixCycle: ZeroHash };
-        const payload: PurchasePayload = { createdBlock: block.number, quote, uplines, automaticApproval,
+        const payload: PurchasePayload = { createdBlock: block.number, quote, uplines, automaticApproval: authorization !== null || automaticApproval,
           recipients: recipients.map(({ userId, reason }) => ({ userId, reason })), signature: await reader.sign(quote) };
         // Only the authority attestation is signed here. Buyer transactions are signed in the extension.
         await reader.purchaseCalls(address, payload, state.decimals);

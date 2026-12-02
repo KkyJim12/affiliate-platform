@@ -46,3 +46,11 @@ export function remainingLevelPrice(level: number) {
   levelPrice(level);
   return Array.from({ length: maxReferralLevel - level + 1 }, (_, index) => levelPrice(level + index)).reduce((sum, price) => sum + price, 0);
 }
+
+// Finite program allowances cover the purchase, remaining upgrades and one
+// same-level rebirth through level 14. Savings have no level-16 target.
+export function programApprovalLimits(level: number) {
+  const remaining = remainingLevelPrice(level);
+  return { reserve: level < maxReferralLevel ? remaining - levelPrice(level) : 0,
+    purchase: remaining * 2 - levelPrice(maxReferralLevel) };
+}

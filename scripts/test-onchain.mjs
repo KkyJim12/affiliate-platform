@@ -38,7 +38,7 @@ try {
   }
   await provider.send('hardhat_setBalance', [owner.address, toBeHex(parseEther('100'))]);
   await provider.send('hardhat_setBalance', [authority.address, toBeHex(parseEther('100'))]);
-  const specs = mainnet ? ['mainnet-app.spec.ts'] : external ? ['connected-wallet.spec.ts','account-settings.spec.ts','platform-workspace.spec.ts'] : ['onchain-referral.spec.ts','onchain-wallet.spec.ts'];
+  const specs = mainnet ? ['mainnet-app.spec.ts', ...(withReserve ? ['connected-wallet.spec.ts'] : [])] : external ? ['connected-wallet.spec.ts','account-settings.spec.ts','platform-workspace.spec.ts'] : ['onchain-referral.spec.ts','onchain-wallet.spec.ts'];
   const child = spawn(process.execPath, ['scripts/test-postgres.mjs', 'ui', ...specs, ...process.argv.slice(2).filter(arg => !['--external','--mainnet','--reserve'].includes(arg))], {
     stdio: 'inherit', env: { ...process.env, NUXT_REFERRAL_PAYMENT_MODE: 'contract', NUXT_EVM_RPC_URL: url, NUXT_EVM_CHAIN_ID: mainnet?'137':'80002',NUXT_PUBLIC_CHAIN_ID:mainnet?'137':'80002',
       NUXT_EVM_TOKEN_ADDRESS: await token.getAddress(), NUXT_EVM_MIN_CONFIRMATIONS: '1', NUXT_REFERRAL_CONTRACT_ADDRESS: await contract.getAddress(),
