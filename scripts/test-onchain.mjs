@@ -43,7 +43,7 @@ try {
     stdio: 'inherit', env: { ...process.env, NUXT_REFERRAL_PAYMENT_MODE: 'contract', NUXT_EVM_RPC_URL: url, NUXT_EVM_CHAIN_ID: mainnet?'137':'80002',NUXT_PUBLIC_CHAIN_ID:mainnet?'137':'80002',
       NUXT_EVM_TOKEN_ADDRESS: await token.getAddress(), NUXT_EVM_MIN_CONFIRMATIONS: '1', NUXT_REFERRAL_CONTRACT_ADDRESS: await contract.getAddress(),
       NUXT_REFERRAL_AUTHORITY_PRIVATE_KEY: authority.privateKey, NUXT_REFERRAL_MIN_CONFIRMATIONS: '1',
-      NUXT_REFERRAL_RESERVE_ADDRESS: reserveAddress,
+      NUXT_REFERRAL_RESERVE_ADDRESS: reserveAddress, NUXT_EVM_WS_RPC_URL: withReserve ? `ws://127.0.0.1:${port}` : '',
       REFERRAL_TEST_OWNER_KEY: owner.privateKey, REFERRAL_TEST_ORIGINAL_FEE: fee, NUXT_PUBLIC_WALLET_MODE: external ? 'external' : 'embedded',
       NUXT_PUBLIC_PASSWORD_LOGIN_ENABLED: passwordLogin },
   });

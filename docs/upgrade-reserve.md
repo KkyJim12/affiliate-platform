@@ -18,9 +18,25 @@ on their own. Existing allowances that are large enough are reused; tokens
 requiring a zero-first approval are supported. Rebirths also consume the
 distributor allowance, so members may eventually need to renew approval.
 
-While the application server is running, the worker checks every **2 seconds**.
-Passes do not overlap, and queued collections become eligible to retry after
-2 seconds. Confirmation time still depends on the network and confirmation policy.
+Set server-only `NUXT_EVM_WS_RPC_URL` to a `ws://` or `wss://` RPC endpoint on the
+same chain as `NUXT_EVM_RPC_URL` to enable event-driven collection. The listener
+checks the chain ID before subscribing to the distributor's `SharePaid` and
+`HeldCommissionReleased` events. A non-redirected third-row matrix payout or a
+held-commission release immediately wakes the worker. New-block notifications
+advance receipt confirmations and collection settlement. The amount remains the
+next level's price divided by eight; this is upgrade savings, separate from the
+distributor's platform fee.
+
+The listener reconnects with backoff, detects silent connections and catches up
+through the durable queue after every connection. Duplicate notifications do not
+authorize duplicate collections. Events only trigger work: confirmed HTTP
+receipts, released allocations, the existing signer and relayer nonce lock still
+authorize each collection. An event arriving during a pass queues another pass.
+
+While the application server is running, the worker also checks every **2 seconds**
+to recover missed events and work without WebSocket configuration. Passes do not
+overlap, and queued collections become eligible to retry after 2 seconds.
+Confirmation time still depends on the network and confirmation policy.
 The reserve panel also refreshes every 2 seconds; collection continues when the
 member leaves the page or closes the browser.
 

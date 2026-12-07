@@ -44,7 +44,7 @@ export default defineNuxtConfig({
   },
   runtimeConfig: {
     referral: { paymentMode: "contract", contractAddress: "", reserveAddress: "", authorityPrivateKey: "", minConfirmations: "2", minGasBalance: "0.003", sponsorExemptMemberIds: "1" },
-    evm: { rpcUrl: "", chainId: "", tokenAddress: "", treasuryAddress: "", minConfirmations: "", explorerApiKey: "" },
+    evm: { rpcUrl: "", wsRpcUrl: "", chainId: "", tokenAddress: "", treasuryAddress: "", minConfirmations: "", explorerApiKey: "" },
     public: { appUrl: "", walletMode: "external", passwordLoginEnabled: false, chainId: "80002" },
   },
   app: {
